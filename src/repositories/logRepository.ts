@@ -1,3 +1,4 @@
+import { from as copyFrom } from "pg-copy-streams";
 import { pool } from "../db/pool.js";
 import type { LogInput } from "../validation/log.js";
 import type {
@@ -37,77 +38,64 @@ function decodeCursor(cursor: string): { timestamp: string; id: string } {
     throw new Error("Invalid cursor");
   }
 }
-export async function createLog(log: LogInput) {
-  const result = await pool.query(
-    `
-      INSERT INTO logs (
-        timestamp,
-        level,
-        service,
-        message,
-        attributes
-      )
-      VALUES ($1, $2, $3, $4, $5)
-      RETURNING
-        id,
-        timestamp,
-        level,
-        service,
-        message,
-        attributes
-    `,
-    [
-      log.timestamp,
-      log.level,
-      log.service,
-      log.message,
-      log.attributes,
-    ],
-  );
 
-  return result.rows[0];
-}
-
+         
 export async function createLogs(logs: LogInput[]) {
   if (logs.length === 0) {
     return [];
   }
 
-  const values: unknown[] = [];
-  const rows: string[] = [];
+  const client = await pool.connect();
 
-  for (const log of logs) {
-    const offset = values.length;
+  const copyStream = copyFrom(`
+    COPY logs (
+      timestamp,
+      level,
+      service,
+      message,
+      attributes
+    )
+    FROM STDIN WITH (FORMAT csv)
+  `);
 
-    values.push(
-      log.timestamp,
-      log.level,
-      log.service,
-      log.message,
-      log.attributes,
-    );
+  try {
+    client.query(copyStream);
 
-    rows.push(
-      `($${offset + 1}, $${offset + 2}, $${offset + 3}, $${offset + 4}, $${offset + 5})`,
-    );
+    const escapeCsv = (value: string) => {
+      return `"${value.replace(/"/g, '""')}"`;
+    };
+
+    for (const log of logs) {
+      const row = [
+        escapeCsv(log.timestamp),
+        escapeCsv(log.level),
+        escapeCsv(log.service),
+        escapeCsv(log.message),
+        escapeCsv(JSON.stringify(log.attributes)),
+      ].join(",");
+
+      if (!copyStream.write(row + "\n")) {
+        await new Promise<void>((resolve) => {
+          copyStream.once("drain", resolve);
+        });
+      }
+    }
+
+    await new Promise<void>((resolve, reject) => {
+      copyStream.once("finish", resolve);
+      copyStream.once("error", reject);
+
+      copyStream.end();
+    });
+
+    return logs;
+  } catch (error) {
+    copyStream.destroy();
+    throw error;
+  } finally {
+    client.release();
   }
-
-  await pool.query(
-    `
-      INSERT INTO logs (
-        timestamp,
-        level,
-        service,
-        message,
-        attributes
-      )
-      VALUES ${rows.join(", ")}
-    `,
-    values,
-  );
-
-  return logs;
-}
+}     
 export async function getLogs(query: LogQuery) {
   const values: unknown[] = [];
   const conditions: string[] = [];
